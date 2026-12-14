@@ -364,3 +364,24 @@ func TestRowsMissingContextState(t *testing.T) {
 		})
 	}
 }
+
+func TestRowDescriptionTypeModifiers(t *testing.T) {
+	columns := Columns{
+		{Name: "unspecified", Oid: pgtype.TimestampOID},
+		{Name: "zero", Oid: pgtype.TimestampOID, HasTypeModifier: true},
+		{Name: "milliseconds", Oid: pgtype.TimestampOID, TypeModifier: 3},
+		{Name: "fixed", Oid: pgtype.BPCharOID, TypeModifier: 7},
+		{Name: "default", Oid: pgtype.TextOID, TypeModifier: -1},
+	}
+	for _, format := range []FormatCode{TextFormat, BinaryFormat} {
+		var out bytes.Buffer
+		require.NoError(t, columns.Define(t.Context(), buffer.NewWriter(slog.Default(), &out), []FormatCode{format}))
+		var desc pgproto3.RowDescription
+		require.NoError(t, desc.Decode(out.Bytes()[5:]))
+		require.Len(t, desc.Fields, len(columns))
+		for i, want := range []int32{-1, 0, 3, 7, -1} {
+			require.Equal(t, want, desc.Fields[i].TypeModifier)
+			require.Equal(t, int16(format), desc.Fields[i].Format)
+		}
+	}
+}
