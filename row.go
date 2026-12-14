@@ -118,6 +118,8 @@ type Column struct {
 	Oid          uint32
 	Width        int16
 	TypeModifier int32
+	// HasTypeModifier distinguishes an explicit zero (e.g. TIME(0)) from an unset modifier.
+	HasTypeModifier bool
 }
 
 // Define writes the column header values to the given writer.
@@ -132,20 +134,12 @@ func (column Column) Define(ctx context.Context, writer *buffer.Writer, format F
 	writer.AddInt16(column.AttrNo)
 	writer.AddInt32(int32(column.Oid))
 	writer.AddInt16(column.Width)
-	// TODO: Support type for type modifiers
-	//
-	// Some types could be overridden using the type modifier field within a RowDescription.
-	// Type modifier (see pg_attribute.atttypmod). The meaning of the
-	// modifier is type-specific.
-	// Atttypmod records type-specific data supplied at table creation time (for
-	// example, the maximum length of a varchar column). It is passed to
-	// type-specific input functions and length coercion functions. The value
-	// will generally be -1 for types that do not need atttypmod.
-	//
-	// https://www.postgresql.org/docs/current/protocol-message-formats.html
-	// https://www.postgresql.org/docs/current/catalog-pg-attribute.html
-
-	writer.AddInt32(-1)
+	// Preserve -1 for columns without a type modifier.
+	modifier := column.TypeModifier
+	if modifier == 0 && !column.HasTypeModifier {
+		modifier = -1
+	}
+	writer.AddInt32(modifier)
 	writer.AddInt16(int16(format))
 }
 
