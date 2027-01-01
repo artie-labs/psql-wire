@@ -58,6 +58,8 @@ type Session struct {
 	Portals    PortalCache
 	Attributes map[string]interface{}
 	reader     *buffer.Reader
+	lifecycle  BatchLifecycle
+	batchOpen  bool
 
 	// pipelining
 	ParallelPipeline ParallelPipelineConfig
@@ -107,6 +109,10 @@ func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *
 		return err
 	}
 
+	srv.lifecycle, _ = ctx.Value(batchLifecycleKey{}).(BatchLifecycle)
+	if srv.lifecycle != nil {
+		defer srv.endBatch()
+	}
 	defer srv.Close()
 
 	for {
@@ -117,23 +123,38 @@ func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *
 }
 
 func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Reader, writer *buffer.Writer, conn net.Conn) error {
-	t, length, err := reader.ReadTypedMsg()
-	if err == io.EOF {
-		return err
-	}
-
-	srv.inExtendedQuery = isExtendedQueryMessage(t)
-
-	// NOTE: we could recover from this scenario
-	if errors.Is(err, buffer.ErrMessageSizeExceeded) {
-		err = srv.handleMessageSizeExceeded(ctx, reader, writer, err)
-		if err != nil {
-			return err
+	var t types.ClientMessage
+	var length int
+	var err error
+	if l := srv.lifecycle; l != nil {
+		if stop := l.BeforeRead(); stop != nil {
+			return stop
 		}
-
-		return nil
+		t, err = reader.ReadType()
+		if err == nil {
+			if !srv.batchOpen {
+				if stop := l.BeforeRead(); stop != nil {
+					return stop
+				}
+			}
+			length, err = reader.ReadUntypedMsg()
+		}
+		// Only a reader error can enter size recovery. Hooks may return even
+		// a wrapped size error to terminate the session immediately.
+		if err != nil {
+			if stop := l.ReadFailed(err); stop != nil {
+				return stop
+			}
+		} else if stop := srv.admitCommand(t); stop != nil {
+			return stop
+		}
+	} else {
+		t, length, err = reader.ReadTypedMsg()
 	}
-
+	srv.inExtendedQuery = isExtendedQueryMessage(t)
+	if errors.Is(err, buffer.ErrMessageSizeExceeded) {
+		return srv.handleMessageSizeExceeded(ctx, reader, writer, t, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -151,6 +172,9 @@ func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Rea
 	err = srv.handleCommand(ctx, conn, t, reader, writer)
 	srv.wg.Done()
 	if errors.Is(err, io.EOF) {
+		if srv.lifecycle != nil && t == types.ClientTerminate {
+			return io.EOF
+		}
 		return nil
 	}
 
@@ -166,7 +190,7 @@ func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Rea
 // type. A fatal error is returned when an unexpected error is returned while
 // consuming the expected message size or when attempting to write the error
 // message back to the client.
-func (srv *Session) handleMessageSizeExceeded(ctx context.Context, reader *buffer.Reader, writer *buffer.Writer, exceeded error) (err error) {
+func (srv *Session) handleMessageSizeExceeded(ctx context.Context, reader *buffer.Reader, writer *buffer.Writer, t types.ClientMessage, exceeded error) (err error) {
 	unwrapped, has := buffer.UnwrapMessageSizeExceeded(exceeded)
 	if !has {
 		return exceeded
@@ -174,7 +198,22 @@ func (srv *Session) handleMessageSizeExceeded(ctx context.Context, reader *buffe
 
 	err = reader.Slurp(unwrapped.Size)
 	if err != nil {
+		if srv.lifecycle != nil {
+			if stop := srv.lifecycle.ReadFailed(err); stop != nil {
+				return stop
+			}
+		}
 		return err
+	}
+	if srv.lifecycle != nil {
+		// The entire frame has now been consumed. Keep an oversized extended
+		// command in the same batch and discard subsequent messages until Sync.
+		if stop := srv.admitCommand(t); stop != nil {
+			return stop
+		}
+		if srv.discards(t) {
+			return nil
+		}
 	}
 
 	return srv.WriteError(ctx, writer, exceeded)
@@ -187,7 +226,7 @@ func (srv *Session) handleMessageSizeExceeded(ctx context.Context, reader *buffe
 func (srv *Session) handleCommand(ctx context.Context, conn net.Conn, t types.ClientMessage, reader *buffer.Reader, writer *buffer.Writer) error {
 	// Per the PostgreSQL protocol, after an error during extended query
 	// processing the server discards all messages until it receives a Sync.
-	if srv.discardUntilSync && t != types.ClientSync && t != types.ClientTerminate {
+	if srv.discards(t) {
 		srv.logger.Debug("discarding message until sync", slog.String("type", t.String()))
 		return nil
 	}
