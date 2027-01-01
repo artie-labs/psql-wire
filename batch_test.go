@@ -3,7 +3,9 @@ package wire
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -14,13 +16,16 @@ import (
 )
 
 type batchRecorder struct {
-	output   bytes.Buffer
-	commands []Command
-	ends     []int
-	reads    int
-	stopRead int
-	failed   error
-	reject   int
+	output       bytes.Buffer
+	commands     []Command
+	ends         []int
+	reads        int
+	stopRead     int
+	failed       error
+	reject       int
+	stopOnError  bool
+	portalCloses int
+	closesAtEnd  int
 }
 
 func (r *batchRecorder) BeforeRead() error {
@@ -37,8 +42,17 @@ func (r *batchRecorder) AdmitCommand(c Command) error {
 	}
 	return nil
 }
-func (r *batchRecorder) ReadFailed(err error) error { r.failed = err; return nil }
-func (r *batchRecorder) BatchEnded()                { r.ends = append(r.ends, r.output.Len()) }
+func (r *batchRecorder) ReadFailed(err error) error {
+	r.failed = err
+	if r.stopOnError {
+		return fmt.Errorf("stop reading: %w", err)
+	}
+	return nil
+}
+func (r *batchRecorder) BatchEnded() {
+	r.closesAtEnd = r.portalCloses
+	r.ends = append(r.ends, r.output.Len())
+}
 
 func (r *batchRecorder) run(t *testing.T, input []byte) error {
 	t.Helper()
@@ -46,6 +60,7 @@ func (r *batchRecorder) run(t *testing.T, input []byte) error {
 	server, err := NewServer(nil, Logger(logger))
 	require.NoError(t, err)
 	session := &Session{Server: server, Statements: server.Statements(), Portals: server.Portals()}
+	session.Portals = &recordClose{session.Portals, r}
 	return session.consumeCommands(WithBatchLifecycle(context.Background(), r), nil, buffer.NewReader(logger, bytes.NewReader(input), 4096), buffer.NewWriter(logger, &r.output))
 }
 
@@ -115,4 +130,63 @@ func TestBatchEndsOnReadyWriteFailure(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 	require.Len(t, r.ends, 1)
 	require.False(t, session.batchOpen)
+}
+
+type recordClose struct {
+	PortalCache
+	r *batchRecorder
+}
+
+func (p *recordClose) Close() {
+	p.PortalCache.Close()
+	p.r.portalCloses++
+}
+
+func TestBatchDisconnectClosesPortalsFirst(t *testing.T) {
+	var r batchRecorder
+	input := (&pgproto3.Close{ObjectType: 'S', Name: "missing"}).Encode(nil)
+	require.ErrorIs(t, r.run(t, input), io.EOF)
+	require.Len(t, r.ends, 1)
+	// The initial idle ReadyForQuery and session cleanup both close portals.
+	require.Equal(t, 2, r.closesAtEnd)
+}
+
+func TestBatchOversizedBind(t *testing.T) {
+	input := (&pgproto3.Close{ObjectType: 'S', Name: "missing"}).Encode(nil)
+	input = (&pgproto3.Bind{Parameters: [][]byte{make([]byte, 5000)}}).Encode(input)
+	t.Run("recover through Sync", func(t *testing.T) {
+		var r batchRecorder
+		more := (&pgproto3.Execute{}).Encode(input)
+		more = (&pgproto3.Sync{}).Encode(more)
+		require.ErrorIs(t, r.run(t, more), io.EOF)
+		require.Len(t, r.ends, 1)
+		require.Equal(t, Command{Type: types.ClientExecute, Discarded: true}, r.commands[len(r.commands)-2])
+		require.Equal(t, r.output.Len(), r.ends[0])
+	})
+	t.Run("terminal hook error", func(t *testing.T) {
+		r := batchRecorder{stopOnError: true}
+		require.ErrorIs(t, r.run(t, input), buffer.ErrMessageSizeExceeded)
+		require.Len(t, r.ends, 1)
+	})
+	t.Run("short body", func(t *testing.T) {
+		var r batchRecorder
+		require.ErrorIs(t, r.run(t, input[:len(input)-1]), io.ErrUnexpectedEOF)
+		require.ErrorIs(t, r.failed, io.ErrUnexpectedEOF)
+		require.Len(t, r.ends, 1)
+	})
+}
+
+func TestBatchTerminateStopsReading(t *testing.T) {
+	logger := slogt.New(t)
+	server, err := NewServer(nil, Logger(logger))
+	require.NoError(t, err)
+	session := &Session{Server: server, Statements: server.Statements(), Portals: server.Portals()}
+	input := (&pgproto3.Terminate{}).Encode(nil)
+	conn, peer := net.Pipe()
+	defer func() { _ = peer.Close(); _ = conn.Close() }()
+	var r batchRecorder
+	err = session.consumeCommands(WithBatchLifecycle(context.Background(), &r), conn, buffer.NewReader(logger, bytes.NewReader(input), 4096), buffer.NewWriter(logger, &r.output))
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, r.failed)
+	require.Equal(t, 2, r.reads)
 }

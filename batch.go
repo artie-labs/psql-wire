@@ -3,7 +3,6 @@ package wire
 import (
 	"context"
 
-	"github.com/jeroenrinzema/psql-wire/pkg/buffer"
 	"github.com/jeroenrinzema/psql-wire/pkg/types"
 )
 
@@ -36,7 +35,9 @@ type BatchLifecycle interface {
 	ReadFailed(error) error
 	// BatchEnded runs once for each accepted StartsBatch, after writing
 	// ReadyForQuery or on command loop exit, including a failed write.
-	// It does not imply commit or delivery to the client.
+	// On exit session caches close first. With ParallelPipeline, outstanding
+	// asynchronous executions can still be running. This callback reports
+	// a protocol boundary, not worker quiescence, commit or client delivery.
 	BatchEnded()
 }
 
@@ -67,31 +68,4 @@ func (srv *Session) endBatch() {
 		srv.batchOpen = false
 		srv.lifecycle.BatchEnded()
 	}
-}
-
-func (srv *Session) readCommand(reader *buffer.Reader) (types.ClientMessage, int, error) {
-	l := srv.lifecycle
-	if l == nil {
-		return reader.ReadTypedMsg()
-	}
-	if err := l.BeforeRead(); err != nil {
-		return 0, 0, err
-	}
-	t, err := reader.ReadType()
-	var length int
-	if err == nil {
-		if !srv.batchOpen {
-			if stop := l.BeforeRead(); stop != nil {
-				return 0, 0, stop
-			}
-		}
-		length, err = reader.ReadUntypedMsg()
-	}
-	if err != nil {
-		if stop := l.ReadFailed(err); stop != nil {
-			return 0, 0, stop
-		}
-		return 0, 0, err
-	}
-	return t, length, srv.admitCommand(t)
 }
