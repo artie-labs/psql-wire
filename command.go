@@ -58,6 +58,8 @@ type Session struct {
 	Portals    PortalCache
 	Attributes map[string]interface{}
 	reader     *buffer.Reader
+	lifecycle  BatchLifecycle
+	batchOpen  bool
 
 	// pipelining
 	ParallelPipeline ParallelPipelineConfig
@@ -108,6 +110,10 @@ func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *
 	}
 
 	defer srv.Close()
+	srv.lifecycle, _ = ctx.Value(batchLifecycleKey{}).(BatchLifecycle)
+	if srv.lifecycle != nil {
+		defer srv.endBatch()
+	}
 
 	for {
 		if err = srv.consumeSingleCommand(ctx, reader, writer, conn); err != nil {
@@ -117,7 +123,7 @@ func (srv *Session) consumeCommands(ctx context.Context, conn net.Conn, reader *
 }
 
 func (srv *Session) consumeSingleCommand(ctx context.Context, reader *buffer.Reader, writer *buffer.Writer, conn net.Conn) error {
-	t, length, err := reader.ReadTypedMsg()
+	t, length, err := srv.readCommand(reader)
 	if err == io.EOF {
 		return err
 	}
@@ -187,7 +193,7 @@ func (srv *Session) handleMessageSizeExceeded(ctx context.Context, reader *buffe
 func (srv *Session) handleCommand(ctx context.Context, conn net.Conn, t types.ClientMessage, reader *buffer.Reader, writer *buffer.Writer) error {
 	// Per the PostgreSQL protocol, after an error during extended query
 	// processing the server discards all messages until it receives a Sync.
-	if srv.discardUntilSync && t != types.ClientSync && t != types.ClientTerminate {
+	if srv.discards(t) {
 		srv.logger.Debug("discarding message until sync", slog.String("type", t.String()))
 		return nil
 	}

@@ -128,6 +128,7 @@ func (srv *Session) readyForQuery(ctx context.Context, writer *buffer.Writer) er
 	if err := writer.End(); err != nil {
 		return err
 	}
+	srv.endBatch()
 	return nil
 }
 
